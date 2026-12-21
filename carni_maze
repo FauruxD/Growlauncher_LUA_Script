@@ -1,0 +1,1143 @@
+-- BOTHAX AUTO CARNIVAL MIRROR MAZE V4
+-- A* INSTANT BURST
+-- AUTO PAUSE + AUTO RESUME
+-- DUAL DETECTION: GetPlayerList + NetID
+--
+-- START (27,25) -> DOOR (26,25)
+-- NEXT (14,32) -> DELAY -> END (24,24)
+--
+-- Rentang scan NetID dapat disesuaikan.
+-- Belum diuji langsung di Bothax.
+-- Deteksi bergantung pada data yang tersedia di client.
+
+local cfg = {
+    enabled = true,
+
+    checkDelay = 150,
+    pathTimeout = 3000,
+    settleDelay = 200,
+
+    doorDelay = 3000,
+    doorRetries = 3,
+    doorTapDelay = 70,
+
+    afterDoorDelay = 1550,
+    afterEndDelay = 1550,
+
+    -- AUTO PAUSE
+    autoPause = true,
+    pauseCheckDelay = 500,
+
+    -- NETID DETECTION
+    netidDetection = true,
+    netidScanMin = 0,
+    netidScanMax = 255,
+
+    -- INSTANT BURST
+    movementState = 0xC30,
+    pixelOffsetX = 6,
+    pixelOffsetY = 2,
+
+    maxRouteSteps = 500,
+    maxSearchNodes = 25000,
+
+    passableFG = {
+        [6] = true,
+        [12] = true
+    },
+
+    solidFG = {},
+
+    trigger1 = {x = 27, y = 25},
+    destination1 = {x = 26, y = 25},
+
+    trigger2 = {x = 14, y = 32},
+    destination2 = {x = 24, y = 24}
+}
+
+local paused = false
+
+local function log(msg)
+    LogToConsole('[Mirror Maze V4] ' .. tostring(msg))
+end
+
+local function safe(fn, ...)
+    if type(fn) ~= 'function' then
+        return nil
+    end
+
+    local ok, value = pcall(fn, ...)
+
+    if ok then
+        return value
+    end
+
+    return nil
+end
+
+local function getPos()
+    local me = safe(GetLocal)
+
+    if not me or not me.pos then
+        return nil, nil
+    end
+
+    return math.floor(me.pos.x / 32),
+           math.floor(me.pos.y / 32)
+end
+
+local function getWorldName()
+    local world = safe(GetWorld)
+
+    if not world or not world.name then
+        return nil
+    end
+
+    return tostring(world.name)
+end
+
+local function isNear(x, y, range)
+    local px, py = getPos()
+
+    if not px then
+        return false
+    end
+
+    range = range or 0
+
+    return math.abs(px - x) <= range
+       and math.abs(py - y) <= range
+end
+
+-- ==========================
+-- DUAL PLAYER DETECTION
+-- ==========================
+
+local function getOtherPlayers(scanNetIDs)
+    local me = safe(GetLocal)
+    local players = safe(GetPlayerList)
+
+    if not me or not me.netid
+       or type(players) ~= 'table' then
+
+        return nil
+    end
+
+    local myNetID = tonumber(me.netid)
+
+    if myNetID == nil then
+        return nil
+    end
+
+    local detected = {}
+    local names = {}
+    local count = 0
+
+    local function registerPlayer(player, fallbackID, method)
+        if not player then
+            return
+        end
+
+        local netid =
+            tonumber(player.netid) or fallbackID
+
+        -- Abaikan NetID sendiri.
+        if netid == myNetID then
+            return
+        end
+
+        local key = netid or player
+
+        -- Hindari duplikasi player.
+        if not detected[key] then
+            detected[key] = true
+            count = count + 1
+
+            names[#names + 1] = (
+                '%s [NetID: %s] [%s]'
+            ):format(
+                tostring(player.name or 'Unknown'),
+                tostring(netid or 'Unknown'),
+                tostring(method)
+            )
+        end
+    end
+
+    -- METODE 1: GetPlayerList.
+    for _, player in pairs(players) do
+        registerPlayer(
+            player,
+            nil,
+            'PlayerList'
+        )
+    end
+
+    -- METODE 2: GetPlayer berdasarkan NetID.
+    -- Scan tambahan ketika PlayerList kosong.
+    if cfg.netidDetection
+       and scanNetIDs
+       and count == 0 then
+
+        if type(GetPlayer) ~= 'function' then
+            return nil
+        end
+
+        for netid = cfg.netidScanMin, cfg.netidScanMax do
+            if netid ~= myNetID then
+
+                local ok, player = pcall(
+                    GetPlayer,
+                    netid
+                )
+
+                if not ok then
+                    return nil
+                end
+
+                registerPlayer(
+                    player,
+                    netid,
+                    'NetID'
+                )
+            end
+        end
+    end
+
+    return count, names
+end
+
+-- ==========================
+-- AUTO PAUSE / AUTO RESUME
+-- ==========================
+
+local function worldClear(scanNetIDs)
+    if not cfg.enabled then
+        return false
+    end
+
+    if not cfg.autoPause then
+        return true
+    end
+
+    local count, names =
+        getOtherPlayers(scanNetIDs)
+
+    -- Jika API gagal, hentikan movement.
+    if count == nil then
+        if not paused then
+            paused = true
+            log('AUTO PAUSE: Player detection gagal')
+        end
+
+        return false
+    end
+
+    if count > 0 then
+        if not paused then
+            paused = true
+
+            log('================================')
+
+            log(('AUTO PAUSE: %d player terdeteksi'):format(
+                count
+            ))
+
+            for _, name in ipairs(names) do
+                log('Detected: ' .. name)
+            end
+
+            log('Menunggu world kosong...')
+            log('================================')
+        end
+
+        return false
+    end
+
+    if paused then
+        paused = false
+
+        log('================================')
+        log('AUTO RESUME: World kosong')
+        log('Script dilanjutkan')
+        log('================================')
+    end
+
+    return true
+end
+
+local function waitUntilClear(expectedWorld)
+    while cfg.enabled do
+        if expectedWorld
+           and getWorldName() ~= expectedWorld then
+
+            return false
+        end
+
+        -- Full detection:
+        -- GetPlayerList + NetID scan.
+        if worldClear(true) then
+            return true
+        end
+
+        Sleep(cfg.pauseCheckDelay)
+    end
+
+    return false
+end
+
+-- Delay dengan pengecekan pemain.
+local function safeDelay(ms, expectedWorld)
+    local remaining = ms
+
+    while remaining > 0 do
+
+        if not waitUntilClear(expectedWorld) then
+            return false
+        end
+
+        local step = math.min(
+            remaining,
+            cfg.checkDelay
+        )
+
+        Sleep(step)
+
+        remaining = remaining - step
+    end
+
+    return waitUntilClear(expectedWorld)
+end
+
+-- ==========================
+-- A* PATHFINDER
+-- ==========================
+
+local function calculateRoute(targetX, targetY, range)
+    range = range or 0
+
+    local world = safe(GetWorld)
+    local me = safe(GetLocal)
+
+    if not world or not world.name
+       or not me or not me.pos then
+
+        return nil, 'World/player belum siap'
+    end
+
+    local width = tonumber(world.width) or 0
+    local height = tonumber(world.height) or 0
+
+    local sx = math.floor(me.pos.x / 32)
+    local sy = math.floor(me.pos.y / 32)
+
+    if width <= 0 or height <= 0
+       or sx < 0 or sx >= width
+       or sy < 0 or sy >= height
+       or targetX < 0 or targetX >= width
+       or targetY < 0 or targetY >= height then
+
+        return nil, 'Koordinat di luar world'
+    end
+
+    local tiles = safe(GetTiles)
+
+    if type(tiles) ~= 'table' then
+        return nil, 'GetTiles gagal'
+    end
+
+    local function index(x, y)
+        return y * width + x
+    end
+
+    local tileMap = {}
+    local itemCache = {}
+    local walkCache = {}
+
+    for _, tile in pairs(tiles) do
+        if tile then
+
+            local x = tonumber(
+                tile.x or (tile.pos and tile.pos.x)
+            )
+
+            local y = tonumber(
+                tile.y or (tile.pos and tile.pos.y)
+            )
+
+            if x and y
+               and x >= 0 and x < width
+               and y >= 0 and y < height then
+
+                tileMap[index(x, y)] = tile
+            end
+        end
+    end
+
+    local function itemInfo(fg)
+        if itemCache[fg] ~= nil then
+            return itemCache[fg] or nil
+        end
+
+        local info =
+            safe(GetItemByIDSafe, fg)
+            or safe(GetItemInfo, fg)
+
+        itemCache[fg] = info or false
+
+        return info
+    end
+
+    local function canWalk(x, y)
+        if x < 0 or x >= width
+           or y < 0 or y >= height then
+
+            return false
+        end
+
+        if x == sx and y == sy then
+            return true
+        end
+
+        local id = index(x, y)
+
+        if walkCache[id] ~= nil then
+            return walkCache[id]
+        end
+
+        local tile = tileMap[id]
+
+        if not tile then
+            tile = safe(GetTile, x, y)
+
+            if tile then
+                tileMap[id] = tile
+            end
+        end
+
+        if not tile then
+            walkCache[id] = false
+            return false
+        end
+
+        local fg = tonumber(tile.fg) or 0
+        local pass = false
+
+        if fg == 0 then
+            pass = true
+
+        elseif cfg.solidFG[fg] then
+            pass = false
+
+        elseif cfg.passableFG[fg] then
+            pass = true
+
+        elseif tile.collidable == false
+            or tile.collidable == 0 then
+
+            pass = true
+
+        else
+            local item = itemInfo(fg)
+
+            local itemCol =
+                item and tonumber(item.coltype) or nil
+
+            local tileCol = tonumber(tile.coltype)
+
+            local itemType =
+                item and tonumber(item.type) or nil
+
+            local enabled =
+                tile.flags and tile.flags.enabled
+
+            if itemCol == 0 or tileCol == 0
+               or itemCol == 2 or tileCol == 2 then
+
+                pass = true
+
+            elseif itemType == 14 then
+                pass = true
+
+            elseif itemType == 2
+                or itemType == 9
+                or itemType == 13
+                or itemType == 26 then
+
+                pass = true
+
+            else
+                local col = itemCol or tileCol
+
+                if col == 4
+                   and (enabled == true or enabled == 1) then
+
+                    pass = true
+
+                elseif col == 9
+                    and (enabled == false or enabled == 0) then
+
+                    pass = true
+                end
+            end
+        end
+
+        walkCache[id] = pass
+
+        return pass
+    end
+
+    local function goalReached(x, y)
+        return math.abs(targetX - x) <= range
+           and math.abs(targetY - y) <= range
+    end
+
+    local function h(x, y)
+        return math.max(0, math.abs(targetX - x) - range)
+             + math.max(0, math.abs(targetY - y) - range)
+    end
+
+    -- Binary Min Heap.
+    local heap = {}
+
+    local function push(id, score)
+        local node = {
+            id = id,
+            score = score
+        }
+
+        local i = #heap + 1
+
+        while i > 1 do
+            local parent = math.floor(i / 2)
+
+            if heap[parent].score <= score then
+                break
+            end
+
+            heap[i] = heap[parent]
+            i = parent
+        end
+
+        heap[i] = node
+    end
+
+    local function pop()
+        if #heap == 0 then
+            return nil
+        end
+
+        local first = heap[1]
+        local last = heap[#heap]
+
+        heap[#heap] = nil
+
+        local size = #heap
+
+        if size > 0 then
+            local i = 1
+
+            while i * 2 <= size do
+                local child = i * 2
+
+                if child < size
+                   and heap[child + 1].score
+                   < heap[child].score then
+
+                    child = child + 1
+                end
+
+                if last.score <= heap[child].score then
+                    break
+                end
+
+                heap[i] = heap[child]
+                i = child
+            end
+
+            heap[i] = last
+        end
+
+        return first
+    end
+
+    local startID = index(sx, sy)
+
+    local gScore = {
+        [startID] = 0
+    }
+
+    local came = {}
+    local closed = {}
+
+    local dx = {1, -1, 0, 0}
+    local dy = {0, 0, 1, -1}
+
+    push(startID, h(sx, sy))
+
+    local visited = 0
+
+    while #heap > 0
+        and visited < cfg.maxSearchNodes do
+
+        local current = pop()
+        local id = current.id
+
+        if not closed[id] then
+            closed[id] = true
+            visited = visited + 1
+
+            local x = id % width
+            local y = math.floor(id / width)
+
+            if goalReached(x, y) then
+                local backward = {}
+                local step = id
+
+                while step ~= startID do
+                    backward[#backward + 1] = {
+                        x = step % width,
+                        y = math.floor(step / width)
+                    }
+
+                    step = came[step]
+
+                    if step == nil then
+                        return nil, 'Rekonstruksi rute gagal'
+                    end
+                end
+
+                local route = {}
+
+                for i = #backward, 1, -1 do
+                    route[#route + 1] = backward[i]
+                end
+
+                if #route > cfg.maxRouteSteps then
+                    return nil, 'Rute terlalu panjang'
+                end
+
+                return route, tostring(world.name)
+            end
+
+            for direction = 1, 4 do
+                local nx = x + dx[direction]
+                local ny = y + dy[direction]
+
+                if canWalk(nx, ny) then
+                    local nid = index(nx, ny)
+
+                    if not closed[nid] then
+                        local cost = gScore[id] + 1
+
+                        if not gScore[nid]
+                           or cost < gScore[nid] then
+
+                            gScore[nid] = cost
+                            came[nid] = id
+
+                            push(
+                                nid,
+                                cost + h(nx, ny)
+                            )
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return nil, 'Tidak ditemukan jalur A*'
+end
+
+-- ==========================
+-- INSTANT BURST
+-- ==========================
+
+local function burstMoveTo(targetX, targetY, range)
+    range = range or 0
+
+    -- Full detection sebelum menghitung rute.
+    if not worldClear(true) then
+        return false
+    end
+
+    if isNear(targetX, targetY, range) then
+        return true
+    end
+
+    local route, worldName =
+        calculateRoute(targetX, targetY, range)
+
+    if not route then
+
+        log(('A* gagal ke (%d,%d): %s'):format(
+            targetX,
+            targetY,
+            tostring(worldName)
+        ))
+
+        return false
+    end
+
+    if #route == 0 then
+        return true
+    end
+
+    local player = safe(GetLocal)
+
+    if not player
+       or getWorldName() ~= worldName then
+
+        return false
+    end
+
+    -- Full detection sebelum burst.
+    if not worldClear(true) then
+        return false
+    end
+
+    local endTile = route[#route]
+
+    log(('INSTANT BURST -> (%d,%d), %d packets'):format(
+        endTile.x,
+        endTile.y,
+        #route
+    ))
+
+    -- Tanpa Sleep antar-packet movement.
+    for i, tile in ipairs(route) do
+
+        -- Quick detection.
+        -- Full NetID scan tidak dilakukan per-tile
+        -- agar tidak membebani Instant Burst.
+
+        if not worldClear(false) then
+            log('Burst dibatalkan: AUTO PAUSE')
+            return false
+        end
+
+        if getWorldName() ~= worldName then
+            return false
+        end
+
+        local ok, err = pcall(SendPacketRaw, false, {
+            type = 0,
+            state = cfg.movementState,
+
+            x = tile.x * 32 + cfg.pixelOffsetX,
+            y = tile.y * 32 + cfg.pixelOffsetY,
+
+            px = tile.x,
+            py = tile.y
+        })
+
+        if not ok then
+            log('Packet ' .. i .. ' gagal: ' .. tostring(err))
+            return false
+        end
+    end
+
+    if not worldClear(false)
+       or getWorldName() ~= worldName then
+
+        return false
+    end
+
+    -- Update posisi client sekali di akhir burst.
+    local ok, err = pcall(SendVariantList, {
+        [0] = 'OnSetPos',
+
+        [1] = {
+            x = endTile.x * 32 + cfg.pixelOffsetX,
+            y = endTile.y * 32 + cfg.pixelOffsetY
+        }
+
+    }, player.netid or -1, 0)
+
+    if not ok then
+        log('OnSetPos gagal: ' .. tostring(err))
+        return false
+    end
+
+    if not safeDelay(
+        cfg.settleDelay,
+        worldName
+    ) then
+
+        return false
+    end
+
+    if isNear(targetX, targetY, range) then
+
+        log(('Sampai di (%d,%d)'):format(
+            targetX,
+            targetY
+        ))
+
+        return true
+    end
+
+    local waited = cfg.settleDelay
+
+    while waited < cfg.pathTimeout do
+
+        if not safeDelay(
+            cfg.checkDelay,
+            worldName
+        ) then
+
+            return false
+        end
+
+        waited = waited + cfg.checkDelay
+
+        if isNear(targetX, targetY, range) then
+            return true
+        end
+    end
+
+    log(('Gagal mencapai (%d,%d)'):format(
+        targetX,
+        targetY
+    ))
+
+    return false
+end
+
+-- ==========================
+-- TAP DOOR
+-- ==========================
+
+local function tapDoor(x, y)
+    if not worldClear(true) then
+        return false
+    end
+
+    local me = safe(GetLocal)
+
+    if not me then
+        return false
+    end
+
+    local worldName = getWorldName()
+
+    local wx = x * 32
+    local wy = y * 32
+
+    local ok, err = pcall(SendPacketRaw, false, {
+        type = 0,
+        state = me.isleft and 48 or 32,
+
+        pos_x = wx,
+        pos_y = wy,
+
+        int_x = x,
+        int_y = y
+    })
+
+    if not ok then
+
+        log('Door position packet gagal: ' .. tostring(err))
+
+        return false
+    end
+
+    Sleep(cfg.doorTapDelay)
+
+    if not worldClear(true)
+       or getWorldName() ~= worldName then
+
+        return false
+    end
+
+    ok, err = pcall(SendPacketRaw, false, {
+        type = 7,
+        state = me.isleft and 2608 or 2592,
+
+        pos_x = wx,
+        pos_y = wy,
+
+        int_x = x,
+        int_y = y,
+
+        int_data = 18
+    })
+
+    if not ok then
+
+        log('Door enter packet gagal: ' .. tostring(err))
+
+        return false
+    end
+
+    return true
+end
+
+-- ==========================
+-- ENTER DOOR
+-- ==========================
+
+local function enterDoor(x, y)
+    if not worldClear(true) then
+        return false
+    end
+
+    if not burstMoveTo(x, y, 1) then
+        log('Gagal mendekati door')
+        return false
+    end
+
+    local oldWorld = getWorldName()
+
+    for i = 1, cfg.doorRetries do
+
+        if not worldClear(true) then
+            return false
+        end
+
+        if isNear(
+            cfg.trigger2.x,
+            cfg.trigger2.y,
+            0
+        ) then
+
+            return true
+        end
+
+        if not isNear(x, y, 1) then
+            return false
+        end
+
+        log(('Door (%d,%d), attempt %d/%d'):format(
+            x,
+            y,
+            i,
+            cfg.doorRetries
+        ))
+
+        if not tapDoor(x, y) then
+            return false
+        end
+
+        local waited = 0
+
+        while waited < cfg.doorDelay do
+
+            Sleep(cfg.checkDelay)
+
+            waited = waited + cfg.checkDelay
+
+            if not worldClear(true) then
+                return false
+            end
+
+            local px, py = getPos()
+
+            if px == cfg.trigger2.x
+               and py == cfg.trigger2.y then
+
+                log('Door berhasil -> (14,32)')
+
+                return true
+            end
+
+            if getWorldName() ~= oldWorld then
+
+                log('World berubah setelah enter door')
+
+                return false
+            end
+        end
+
+        log('Door timeout, mencoba ulang...')
+    end
+
+    log('Door gagal setelah ' .. cfg.doorRetries .. ' percobaan')
+
+    return false
+end
+
+-- ==========================
+-- TRIGGER 1: START -> DOOR
+-- ==========================
+
+local function handleTrigger1()
+    log('START (27,25) -> TAP DOOR (26,25)')
+
+    return enterDoor(
+        cfg.destination1.x,
+        cfg.destination1.y
+    )
+end
+
+-- ==========================
+-- TRIGGER 2: DELAY -> END
+-- ==========================
+
+local function handleTrigger2()
+    local worldName = getWorldName()
+
+    log('Posisi setelah door: (14,32)')
+
+    log(('AFTER DOOR DELAY: %dms'):format(
+        cfg.afterDoorDelay
+    ))
+
+    -- Tunggu verifikasi perpindahan door.
+    if not safeDelay(
+        cfg.afterDoorDelay,
+        worldName
+    ) then
+
+        return false
+    end
+
+    -- Pastikan posisi tidak berubah selama delay.
+    if not isNear(
+        cfg.trigger2.x,
+        cfg.trigger2.y,
+        0
+    ) then
+
+        log('Posisi berubah setelah door delay')
+
+        return false
+    end
+
+    log('BURST (14,32) -> (24,24)')
+
+    local success = burstMoveTo(
+        cfg.destination2.x,
+        cfg.destination2.y,
+        0
+    )
+
+    if not success then
+
+        log('Gagal mencapai END')
+
+        return false
+    end
+
+    -- Delay setelah END.
+    log(('AFTER END DELAY: %dms'):format(
+        cfg.afterEndDelay
+    ))
+
+    if not safeDelay(
+        cfg.afterEndDelay,
+        worldName
+    ) then
+
+        return false
+    end
+
+    -- Pastikan tidak terkena rubberband.
+    if not isNear(
+        cfg.destination2.x,
+        cfg.destination2.y,
+        0
+    ) then
+
+        log('Posisi berubah setelah mencapai END')
+
+        return false
+    end
+
+    log('================================')
+    log('MIRROR MAZE COMPLETED!')
+    log('================================')
+
+    return true
+end
+
+-- ==========================
+-- STARTUP
+-- ==========================
+
+local me = safe(GetLocal)
+
+log('================================')
+log('AUTO CARNIVAL MIRROR MAZE V4')
+log('STATUS: AKTIF')
+log('MODE: A* INSTANT BURST')
+log('AUTO PAUSE: ' .. tostring(cfg.autoPause))
+log('NETID DETECTION: ' .. tostring(cfg.netidDetection))
+
+log('MY NETID: ' .. tostring(
+    me and me.netid or 'Unknown'
+))
+
+log(('NETID RANGE: %d - %d'):format(
+    cfg.netidScanMin,
+    cfg.netidScanMax
+))
+
+log('START: (27,25)')
+log('DOOR : (26,25)')
+log('NEXT : (14,32)')
+log('END  : (24,24)')
+
+log('DOOR DELAY: ' .. cfg.afterDoorDelay .. 'ms')
+log('END DELAY: ' .. cfg.afterEndDelay .. 'ms')
+
+log('================================')
+
+-- ==========================
+-- MAIN LOOP
+-- ==========================
+
+local lastTrigger = nil
+
+while cfg.enabled do
+
+    -- Reset trigger setelah Auto Pause.
+    if paused then
+        lastTrigger = nil
+    end
+
+    -- Tunggu hingga tidak ada pemain lain.
+    if waitUntilClear() then
+
+        local x, y = getPos()
+        local trigger = nil
+
+        if x == cfg.trigger1.x
+           and y == cfg.trigger1.y then
+
+            trigger = 1
+
+        elseif x == cfg.trigger2.x
+           and y == cfg.trigger2.y then
+
+            trigger = 2
+        end
+
+        if trigger ~= lastTrigger then
+            lastTrigger = trigger
+
+            if trigger == 1 then
+
+                local doorSuccess = handleTrigger1()
+
+                if doorSuccess and isNear(
+                    cfg.trigger2.x,
+                    cfg.trigger2.y,
+                    0
+                ) then
+
+                    lastTrigger = 2
+
+                    handleTrigger2()
+                end
+
+            elseif trigger == 2 then
+
+                handleTrigger2()
+
+            end
+        end
+    end
+
+    Sleep(cfg.checkDelay)
+end
